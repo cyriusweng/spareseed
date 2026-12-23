@@ -49,8 +49,9 @@ def config_path(profile_dir=None, platform=sys.platform):
         base = os.environ.get("APPDATA", os.path.expanduser("~"))
         return os.path.join(base, "qBittorrent", "qBittorrent.ini")
     if platform == "darwin":
-        return os.path.expanduser("~/Library/Application Support/qBittorrent/qBittorrent.ini")
-    base = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+        home = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+        return os.path.join(home, "qBittorrent", "qBittorrent.ini")
+    base = os.environ.get("XDG_CONFIG_HOME", os.path.join(os.path.expanduser("~"), ".config"))
     return os.path.join(base, "qBittorrent", "qBittorrent.conf")
 
 
