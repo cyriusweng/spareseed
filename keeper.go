@@ -5,7 +5,6 @@ package main
 // torrents inside their own allowance. The user never has to think about it.
 
 import (
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +16,6 @@ const (
 	metaStall     = 24 * time.Hour  // no metadata for this long means nobody reachable has the file
 	progressStall = 72 * time.Hour  // metadata arrived, yet almost nothing moved and no seeder is connected
 	minProgress   = 0.01
-	deadSpeed     = 1 << 20 // bytes per second per dead torrent, to bound what lands between two checks
 )
 
 type keeper struct {
@@ -98,10 +96,10 @@ func (k *keeper) light(c *client, s settings) {
 	if !s.KeepStalled {
 		k.removeStalled(c, category)
 	}
-	if s.DeadChoice == "yes" {
+	if s.DeadChoice == "yes" && !s.KeepStalled {
 		k.removeStalled(c, deadCategory)
-		k.enforceDead(c, s)
 	}
+	k.enforceDead(c, s)
 }
 
 // heavy re-reads the swarm list and fills whatever is left of the budget.
@@ -161,63 +159,63 @@ func (k *keeper) removeStalled(c *client, cat string) {
 	}
 	for _, hash := range append(noInfo, noMove...) {
 		delete(ledger, hash)
+		delete(ledger, "pending:"+cat+":"+hash)
 	}
 	if err := saveLedger(ledger); err != nil {
 		k.log.add("账本没存上：%v", err)
 	}
 }
 
-// enforceDead keeps the dead torrents inside their own allowance. Each starts as a magnet that
-// costs nothing, yet many find a partial copy somewhere and begin to take disk space. The largest
-// active ones are stopped once the allowance is used up, and started again when there is room for
-// them to finish. A dead torrent that completes is the whole point: one more copy saved.
+// Pause unfinished downloads from older versions if their full sizes will
+// not fit. Leave the files and completed seeds alone.
 func (k *keeper) enforceDead(c *client, s settings) {
 	list, err := c.torrentsIn(deadCategory)
 	if err != nil {
 		return
 	}
-	allowance := int64(deadAllowance(s) * gib)
-	var active, parked []torrentInfo
-	var usedActive, usedParked int64
+	ledger, err := loadLedger()
+	regular, listErr := c.torrentsIn(category)
+	if err != nil || listErr != nil {
+		k.log.add("暂时读不到预算或任务列表，本轮先跳过。")
+		return
+	}
+	main, mainErr := reservedGB(category, regular, ledger)
+	reserved, deadErr := reservedGB(deadCategory, list, ledger)
+	limit := min(deadAllowance(s), max(0, s.GB-main))
+	unknown := mainErr != nil || deadErr != nil
+	unsafe := unknown || reserved > limit || s.DeadChoice == "no"
+	var stop []string
+	// Pausing does not give the budget back.
 	for _, t := range list {
 		if t.Progress >= 1 && !k.done[t.Hash] {
 			k.done[t.Hash] = true
 			k.log.add("救回来一个死种：%s（%.2f GB）", t.Name, float64(t.Size)/gib)
 		}
-		if t.stopped() {
-			parked = append(parked, t)
-			usedParked += t.Completed
-			continue
-		}
-		active = append(active, t)
-		usedActive += t.Completed
-	}
-	sort.Slice(active, func(i, j int) bool { return active[i].Completed > active[j].Completed })
-	var stop []string
-	for i := 0; usedActive > allowance && i < len(active); i++ {
-		stop = append(stop, active[i].Hash)
-		usedActive -= active[i].Completed
-	}
-	if len(stop) > 0 && c.setStopped(stop, true) == nil {
-		k.log.add("死种占的空间超过了 %.0f GB，先暂停了 %d 个", float64(allowance)/gib, len(stop))
-	}
-	room := allowance - usedActive - usedParked
-	remaining := func(t torrentInfo) int64 { return max(t.Size-t.Completed, 0) }
-	sort.Slice(parked, func(i, j int) bool { return remaining(parked[i]) < remaining(parked[j]) })
-	var start []string
-	for _, t := range parked {
-		if need := remaining(t); need <= room {
-			start = append(start, t.Hash)
-			room -= need
+		if unsafe && t.Progress < 1 && !t.stopped() {
+			stop = append(stop, t.Hash)
 		}
 	}
-	if len(start) > 0 && c.setStopped(start, false) == nil {
-		k.log.add("死种那边有空余了，恢复了 %d 个", len(start))
+	var written float64
+	for _, t := range list {
+		written += float64(t.Completed) / gib
+	}
+	if unknown || main+written > s.GB {
+		for _, t := range regular {
+			if t.Progress < 1 && !t.stopped() {
+				stop = append(stop, t.Hash)
+			}
+		}
+	}
+	if len(stop) > 0 {
+		if err := c.setStopped(stop, true); err != nil {
+			k.log.add("暂停救援下载失败：%v", err)
+			return
+		}
+		k.log.add("预算不足、大小未知或已关闭救援，暂停了 %d 个下载。文件保留在原处。", len(stop))
 	}
 }
 
-// topUpDead holds up to deadCap torrents that have no seeder. They start as magnets and cost no
-// disk space until one of them finds data.
+// Reserve the entire file before handing a magnet to qBittorrent.
 func (k *keeper) topUpDead(c *client, s settings) {
 	heldList, err := c.torrentsIn(deadCategory)
 	if err != nil || len(heldList) >= deadCap {
@@ -232,32 +230,55 @@ func (k *keeper) topUpDead(c *client, s settings) {
 	for _, t := range heldList {
 		exclude[t.Hash] = true
 	}
-	if main, err := c.torrentsIn(category); err == nil {
-		for _, t := range main {
-			exclude[t.Hash] = true
-		}
+	ledger, err := loadLedger()
+	if err != nil {
+		return
 	}
-	if ledger, err := loadLedger(); err == nil {
-		for hash := range ledger {
-			exclude[hash] = true
-		}
+	main, err := c.torrentsIn(category)
+	if err != nil {
+		return
+	}
+	regular, err := reservedGB(category, main, ledger)
+	if err != nil {
+		return
+	}
+	held, err := reservedGB(deadCategory, heldList, ledger)
+	if err != nil {
+		return
+	}
+	room := min(deadAllowance(s), s.GB-regular) - held
+	if room <= 0 {
+		return
+	}
+	for _, t := range main {
+		exclude[t.Hash] = true
+	}
+	for hash := range ledger {
+		exclude[hash] = true
 	}
 	seed, err := installSeed()
 	if err != nil {
 		return
 	}
-	chosen := chooseDead(torrents, deadCap-len(heldList), seed, exclude)
+	reserveRounding(torrents)
+	var chosen []torrent
+	for _, t := range chooseDead(torrents, len(torrents), seed, exclude) {
+		if len(chosen)+len(heldList) >= deadCap {
+			break
+		}
+		if t.SizeGB <= room && !exclude[t.Hash] {
+			chosen = append(chosen, t)
+			exclude[t.Hash] = true
+			room -= t.SizeGB
+		}
+	}
 	if len(chosen) == 0 {
 		return
-	}
-	magnets := make([]string, 0, len(chosen))
-	for _, t := range chosen {
-		magnets = append(magnets, t.Magnet)
 	}
 	if err := c.ensureCategory(deadCategory, s.Dir); err != nil {
 		return
 	}
-	if err := c.add(magnets, deadCategory, deadSpeed); err != nil {
+	if err := addReserved(c, deadCategory, chosen); err != nil {
 		k.log.add("想挂死种，没成功：%v", err)
 		return
 	}

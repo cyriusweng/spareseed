@@ -18,18 +18,50 @@ const (
 	gib          = float64(1 << 30) // the source's "GB" and the client's sizes are binary gigabytes
 	maxTrackers  = 50
 	deadCategory = "spareseed-dead"
-	deadCap      = 100 // dead torrents held at once; each starts as a magnet and costs nothing until it finds data
+	deadCap      = 100 // Maximum number of rescue tasks, each with its full size reserved.
 )
 
 var trackerSchemes = []string{"udp://", "http://", "https://", "wss://"}
 
-// deadAllowance is the disk space dead torrents may take, on top of the main budget: a fifth of
-// the budget and at least 5 GB, unless the user set a number.
+// Both categories draw on one budget. The rescue limit is a share of it.
 func deadAllowance(s settings) float64 {
-	if s.DeadGB > 0 {
-		return s.DeadGB
+	limit := s.DeadGB
+	if limit <= 0 {
+		limit = max(5, math.Floor(s.GB/5))
 	}
-	return math.Max(5, math.Floor(s.GB/5))
+	return min(s.GB, limit)
+}
+
+// Count each download at its full size, even when paused. A magnet may still
+// be waiting for its file list, so keep the size we reserved before adding it.
+func reservedGB(cat string, list []torrentInfo, ledger map[string]float64) (float64, error) {
+	seen := make(map[string]bool)
+	total := 0.0
+	for _, t := range list {
+		size := max(ledger[t.Hash], float64(max(t.Size, t.Completed))/gib)
+		if t.Size <= 0 && ledger[t.Hash] <= 0 {
+			return 0, fmt.Errorf("有种子大小未知，先暂停补种：%s", t.Name)
+		}
+		total += size
+		seen[t.Hash] = true
+	}
+	for key, size := range ledger {
+		hash, pending := strings.CutPrefix(key, "pending:"+cat+":")
+		if pending && !seen[hash] {
+			total += size
+		}
+	}
+	return total, nil
+}
+
+// ATor lists sizes to two decimal places. Leave one unit of rounding
+// room per file while the client is still fetching its metadata.
+func reserveRounding(rows []torrent) {
+	for i := range rows {
+		if rows[i].SizeGB > 0 {
+			rows[i].SizeGB += 0.01
+		}
+	}
 }
 
 type check struct {
@@ -89,17 +121,7 @@ func spentGB(c *client, ledger map[string]float64) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	present := map[string]bool{}
-	for _, t := range list {
-		present[t.Hash] = true
-	}
-	spent := 0.0
-	for hash, size := range ledger {
-		if present[hash] {
-			spent += size
-		}
-	}
-	return spent, nil
+	return reservedGB(category, list, ledger)
 }
 
 // makePlan works out what to add next: the budget minus what the client still holds.
@@ -114,14 +136,27 @@ func makePlan(c *client, source string, s settings, seedOverride int64) (plan, e
 	if err != nil {
 		return p, err
 	}
-	p.SpentGB, p.RemainingGB = spent, math.Max(s.GB-spent, 0)
-	if s.GB-spent <= 0 {
+	dead, err := c.torrentsIn(deadCategory)
+	if err != nil {
+		return p, err
+	}
+	rescue, err := reservedGB(deadCategory, dead, ledger)
+	if err != nil {
+		return p, err
+	}
+	p.SpentGB = spent + rescue
+	if s.DeadChoice == "yes" {
+		rescue = max(rescue, deadAllowance(s))
+	}
+	p.RemainingGB = max(0, s.GB-spent-rescue)
+	if p.RemainingGB <= 0 {
 		return p, nil
 	}
 	torrents, _, err := load(source, false)
 	if err != nil {
 		return p, err
 	}
+	reserveRounding(torrents)
 	seed := seedOverride
 	if seed == 0 {
 		if seed, err = installSeed(); err != nil {
@@ -132,11 +167,16 @@ func makePlan(c *client, source string, s settings, seedOverride int64) (plan, e
 	for hash := range ledger {
 		exclude[hash] = true
 	}
-	chosen, used, err := choose(torrents, s.GB-spent, s.Mode, seed, exclude)
+	for _, t := range dead {
+		exclude[t.Hash] = true
+	}
+	chosen, used, err := choose(torrents, p.RemainingGB, s.Mode, seed, exclude)
 	if err != nil {
 		return p, err
 	}
-	p.Torrents, p.UsedGB = chosen, used
+	if len(chosen) > 0 {
+		p.Torrents, p.UsedGB = chosen, used
+	}
 	return p, nil
 }
 
@@ -158,19 +198,36 @@ func applyPlan(c *client, p plan, s settings) error {
 	if err := c.ensureCategory(category, s.Dir); err != nil {
 		return err
 	}
-	magnets := make([]string, 0, len(p.Torrents))
+	return addReserved(c, category, p.Torrents)
+}
+
+// Keep pending reservations across restarts until qBittorrent confirms the batch.
+func addReserved(c *client, cat string, batch []torrent) error {
+	ledger, err := loadLedger()
+	if err != nil {
+		return err
+	}
+	magnets := make([]string, 0, len(batch))
 	wanted := map[string]bool{}
-	for _, t := range p.Torrents {
+	for _, t := range batch {
+		if t.SizeGB <= 0 || wanted[t.Hash] {
+			return fmt.Errorf("种子大小或编号有误：%s", t.Hash)
+		}
 		magnets = append(magnets, t.Magnet)
 		wanted[t.Hash] = true
+		ledger[t.Hash] = t.SizeGB
+		ledger["pending:"+cat+":"+t.Hash] = t.SizeGB
 	}
-	if err := c.add(magnets, category, 0); err != nil {
+	if err := saveLedger(ledger); err != nil {
+		return err
+	}
+	if err := c.add(magnets, cat, 0); err != nil {
 		return err
 	}
 	// Magnets join the list asynchronously, so give the client a moment before judging the result.
 	present := map[string]bool{}
 	for range 10 {
-		list, err := c.torrentsIn(category)
+		list, err := c.torrentsIn(cat)
 		if err != nil {
 			return err
 		}
@@ -183,22 +240,19 @@ func applyPlan(c *client, p plan, s settings) error {
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-	ledger, err := loadLedger()
-	if err != nil {
-		return err
-	}
+	// Keep reservations for any additions still in flight.
 	added := 0
-	for _, t := range p.Torrents {
+	for _, t := range batch {
 		if present[t.Hash] {
-			ledger[t.Hash] = t.SizeGB
+			delete(ledger, "pending:"+cat+":"+t.Hash)
 			added++
 		}
 	}
 	if err := saveLedger(ledger); err != nil {
 		return err
 	}
-	if added < len(p.Torrents) {
-		return fmt.Errorf("qBittorrent 只收下了 %d 个种子（一共 %d 个）", added, len(p.Torrents))
+	if added < len(batch) {
+		return fmt.Errorf("qBittorrent 只收下了 %d 个种子（一共 %d 个）", added, len(batch))
 	}
 	return nil
 }

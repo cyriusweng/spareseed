@@ -119,19 +119,22 @@ func (s *server) buildState() state {
 		st.ClientNote = "连不上 qBittorrent 的控制接口"
 	} else {
 		st.ClientOK, st.Version, st.Checks = true, version, checks
-		if ledger, err := loadLedger(); err == nil {
-			st.SpentGB, _ = spentGB(c, ledger)
+		ledger, ledgerErr := loadLedger()
+		main, mainErr := spentGB(c, ledger)
+		dead, listErr := c.torrentsIn(deadCategory)
+		rescue, sizeErr := reservedGB(deadCategory, dead, ledger)
+		st.DeadAllowanceGB = deadAllowance(st.Settings)
+		st.DeadCount = len(dead)
+		for _, t := range dead {
+			st.DeadUsedGB += float64(t.Completed) / gib
 		}
+		if ledgerErr != nil || mainErr != nil || listErr != nil || sizeErr != nil {
+			st.ClientNote = "有种子大小未知或账本读取失败，暂停补种。"
+		}
+		st.SpentGB = main + rescue
 		st.RemainingGB = math.Max(st.Settings.GB-st.SpentGB, 0)
 		if view, err := status(c, category); err == nil {
 			st.Torrents, st.TotalGB, st.Stalled = view.Torrents, view.TotalGB, view.Stalled
-		}
-		st.DeadAllowanceGB = deadAllowance(st.Settings)
-		if dead, err := c.torrentsIn(deadCategory); err == nil {
-			st.DeadCount = len(dead)
-			for _, t := range dead {
-				st.DeadUsedGB += float64(t.Completed) / gib
-			}
 		}
 	}
 	folder := st.Settings.Dir
@@ -215,6 +218,10 @@ type form struct {
 func (s *server) start(in form) error {
 	current, _ := loadSettings()
 	current.GB, current.Mode, current.AutoStart, current.KeepStalled = in.GB, in.Mode, in.AutoStart, in.KeepStalled
+	current.DeadGB = in.DeadGB
+	if in.Answer == "yes" || in.Answer == "no" {
+		current.DeadChoice = in.Answer
+	}
 	if current.Mode == "" {
 		current.Mode = "balanced"
 	}
@@ -316,6 +323,10 @@ func (s *server) routes() *http.ServeMux {
 			}
 			s0, _ := loadSettings()
 			s0.GB, s0.Dir, s0.Mode = in.GB, dir, in.Mode
+			s0.DeadGB = in.DeadGB
+			if in.Answer == "yes" || in.Answer == "no" {
+				s0.DeadChoice = in.Answer
+			}
 			if s0.Mode == "" {
 				s0.Mode = "balanced"
 			}

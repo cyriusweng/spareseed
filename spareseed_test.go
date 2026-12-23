@@ -288,6 +288,13 @@ func TestMakePlanSubtractsWhatTheClientStillHolds(t *testing.T) {
 	}
 }
 
+func TestFirstRunHasEmptyLogArray(t *testing.T) {
+	useTempCache(t)
+	if lines := newLogger().recent(); lines == nil || len(lines) != 0 {
+		t.Fatalf("the page expects an empty log array, got %#v", lines)
+	}
+}
+
 func TestKeeperDropsWhatWillNeverArrive(t *testing.T) {
 	useTempCache(t)
 	f, c := newFakeQbt(t)
@@ -300,6 +307,7 @@ func TestKeeperDropsWhatWillNeverArrive(t *testing.T) {
 		{Hash: "young", State: "metaDL", AddedOn: f.now},
 	}
 	ledger := map[string]float64{"no-info": 1, "no-move": 1, "fresh": 1, "young": 1}
+	ledger["pending:"+category+":no-info"] = 1
 	if err := saveLedger(ledger); err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +337,7 @@ func TestKeeperKeepsDeadTorrentsInsideTheirAllowance(t *testing.T) {
 	}
 	log := newLogger()
 	k := newKeeper(log)
-	// A budget of 100 GB gives the dead torrents 20 GB. The active ones hold 25 GB, so the largest goes.
+	// The 20 GB allowance is already exceeded, even if every download stops.
 	k.enforceDead(c, settings{GB: 100})
 	f.mu.Lock()
 	states := map[string]string{}
@@ -337,14 +345,14 @@ func TestKeeperKeepsDeadTorrentsInsideTheirAllowance(t *testing.T) {
 		states[x.Hash] = x.State
 	}
 	f.mu.Unlock()
-	if states["big"] != "stoppedDL" || states["mid"] != "stalledDL" || states["small"] != "downloading" {
+	if states["big"] != "stoppedDL" || states["mid"] != "stoppedDL" || states["small"] != "stoppedDL" {
 		t.Fatalf("states: %v", states)
 	}
-	if states["parked"] != "downloading" {
-		t.Fatalf("a parked torrent that fits (1 GB left) should start again: %v", states)
+	if states["parked"] != "stoppedDL" || states["rescued"] != "uploading" || len(f.deleted) != 0 {
+		t.Fatalf("keep paused files and completed seeds: %v", states)
 	}
 	lines := fmt.Sprint(log.recent())
-	for _, want := range []string{"救回来一个死种", "超过了 20 GB，先暂停了 1 个", "恢复了 1 个"} {
+	for _, want := range []string{"救回来一个死种", "暂停了 3 个下载"} {
 		if !strings.Contains(lines, want) {
 			t.Fatalf("log lacks %q: %s", want, lines)
 		}
@@ -352,13 +360,89 @@ func TestKeeperKeepsDeadTorrentsInsideTheirAllowance(t *testing.T) {
 }
 
 func TestDeadAllowanceIsAFifthOfTheBudgetAndAtLeastFive(t *testing.T) {
-	for in, want := range map[float64]float64{100: 20, 10: 5, 7: 5, 0: 5, 250: 50} {
+	for in, want := range map[float64]float64{100: 20, 10: 5, 7: 5, 0: 0, 2: 2, 250: 50} {
 		if got := deadAllowance(settings{GB: in}); got != want {
 			t.Errorf("budget %v: allowance %v, want %v", in, got, want)
 		}
 	}
 	if deadAllowance(settings{GB: 100, DeadGB: 3}) != 3 {
 		t.Error("a number the user set should win")
+	}
+}
+
+func TestSharedBudget(t *testing.T) {
+	useTempCache(t)
+	f, c := newFakeQbt(t)
+	gb := int64(gib)
+	f.categories[category] = []torrentInfo{{Hash: "main", Size: 4 * gb}}
+	f.categories[deadCategory] = []torrentInfo{{Hash: "parked", State: "stoppedDL", Size: 2 * gb, Completed: gb}}
+	for _, answer := range []string{"yes", "no"} {
+		p, err := makePlan(c, "", settings{GB: 6, DeadGB: 2, DeadChoice: answer}, 1)
+		if err != nil || p.SpentGB != 6 || p.RemainingGB != 0 || len(p.Torrents) != 0 {
+			t.Fatalf("paused file lost its reservation: %+v %v", p, err)
+		}
+	}
+	f.categories[deadCategory] = []torrentInfo{{Hash: "unknown", State: "metaDL"}}
+	if _, err := makePlan(c, "", settings{GB: 4}, 1); err == nil {
+		t.Fatal("unknown size should block additions")
+	}
+}
+
+func TestPendingRescue(t *testing.T) {
+	useTempCache(t)
+	_, c := newFakeQbt(t)
+	x := mk(3, 2, 0, 0)
+	if err := addReserved(c, deadCategory, []torrent{x}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := makePlan(c, "", settings{GB: 2}, 1)
+	if err != nil || p.SpentGB != 2 || p.RemainingGB != 0 {
+		t.Fatalf("missing magnet reservation: %+v %v", p, err)
+	}
+	pending := map[string]float64{"pending:" + deadCategory + ":" + x.Hash: 2, x.Hash: 2}
+	for _, list := range [][]torrentInfo{nil, {{Hash: x.Hash}}} {
+		if got, err := reservedGB(deadCategory, list, pending); err != nil || got != 2 {
+			t.Fatalf("reservation counted incorrectly: %v %v", got, err)
+		}
+	}
+}
+
+func TestUnreadableLedgerLeavesTransfersAlone(t *testing.T) {
+	useTempCache(t)
+	f, c := newFakeQbt(t)
+	f.categories[category] = []torrentInfo{{Hash: "active", Size: int64(gib), State: "downloading"}}
+	if err := os.MkdirAll(ledgerPath(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	newKeeper(newLogger()).enforceDead(c, settings{GB: 10})
+	if f.called("/torrents/stop") != 0 {
+		t.Fatal("read failure stopped existing downloads")
+	}
+}
+
+func TestRescueAdmissionBeforeMetadata(t *testing.T) {
+	useTempCache(t)
+	f, c := newFakeQbt(t)
+	f.categories[category] = []torrentInfo{{Hash: "main", Size: 4 * int64(gib)}}
+	rows := make([]string, minRows)
+	for i := range rows {
+		x := mk(i+1, 0.98, 0, 0)
+		rows[i] = fmt.Sprintf("%s,name,0.98,0,0,%s,False", x.Hash, x.Magnet)
+	}
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, sourceCSV(rows...))
+	}))
+	defer src.Close()
+	empty, err := makePlan(c, src.URL, settings{GB: 6, Mode: "balanced"}, 1)
+	if err != nil || empty.Torrents == nil || len(empty.Torrents) != 0 {
+		t.Fatalf("a rescue-only list should give an empty regular preview: %+v, %v", empty, err)
+	}
+	s := settings{GB: 6, DeadGB: 5, DeadChoice: "yes", SourceURL: src.URL, Dir: t.TempDir()}
+	k := newKeeper(newLogger())
+	k.topUpDead(c, s)
+	k.topUpDead(c, s)
+	if got := len(f.hashesIn(deadCategory)); got != 2 {
+		t.Fatalf("expected two reservations across both rounds, got %d", got)
 	}
 }
 

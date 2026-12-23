@@ -82,7 +82,7 @@ func logPath() string {
 
 // newLogger starts from the tail of the log file, so the page can show earlier runs too.
 func newLogger() *logger {
-	l := &logger{}
+	l := &logger{lines: []logLine{}}
 	data, err := os.ReadFile(logPath())
 	if err != nil {
 		return l

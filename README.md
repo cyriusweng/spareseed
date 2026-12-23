@@ -39,7 +39,7 @@ The Linux package holds a plain program file. In a terminal, go to that folder, 
 
 ## What it does on your computer
 
-- **It never goes over the number you gave.** Every torrent it adds is written in a ledger, and the next round subtracts what is already used. The files go to the folder you chose, in a qBittorrent category called `spareseed`.
+- **Both categories share one budget.** Before adding a torrent, spareseed reserves its full listed size. Paused downloads keep their reservations. In qBittorrent the categories are `spareseed` and `spareseed-dead`.
 - **It follows the list, which changes every 2 hours.** Every two hours it checks the list and fills any room with new torrents.
 - **It swaps out torrents that go nowhere.** One that still has no file information after a day is removed. One that moved almost nothing in three days, with no seeder, is deleted and its room goes to others.
 - **It looks every 5 minutes.** Those checks talk only to qBittorrent on this machine.
@@ -52,7 +52,7 @@ Its own records (the ledger, settings and log) live in the cache folder: `%LOCAL
 
 The list contains torrents that have no seeder left. The page asks whether you want to help with them.
 
-If you say yes, it holds up to 100 of them. Each starts as a tiny link and takes no space. In testing, many of them later found partial copies online and began to take disk space, so they have their own allowance: by default a fifth of your budget and at least 5 GB. You can change it under "更多选项". When they pass the allowance, the largest ones are stopped until there is room. Each one that completes is logged as "救回来一个死种": one more copy saved.
+Tick the rescue box to set aside part of your budget for up to 100 torrents. The default is a fifth, with a minimum of 5 GB or your whole budget if smaller. Change it under "更多选项". If older downloads exceed the budget, spareseed pauses unfinished downloads and keeps the files. Review them in qBittorrent before resuming.
 
 Saying "先不用" changes nothing else.
 
@@ -75,7 +75,7 @@ It depends on the size of the torrent and on the other side. Small ones of a few
 Yes. Progress is kept and it carries on after the next boot. While the computer is off, nobody can fetch your copy. Tick "Start qBittorrent on system start" in qBittorrent (Tools, Options, General) so that both programs come up by themselves.
 
 **Will it fill my disk?**
-It never goes over the number you gave. Before it starts, it also checks how much room the disk has left and tells you when that is too little.
+Leave some space free. The list rounds file sizes, and other apps can use space too. For a hard limit, use a separate volume or a disk quota.
 
 **Where is it after a reboot?**
 Windows: a file called `spareseed.cmd` in your Startup folder. macOS: `~/Library/LaunchAgents/github.cyriusweng.spareseed.plist`. Linux: a user unit called `spareseed.service`. "彻底退出" on the page removes them. To run without starting at boot, untick the box above "更多选项" and save.

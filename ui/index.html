@@ -55,6 +55,7 @@
     <label>文件放在这个文件夹<br><input id="dir" type="text" spellcheck="false"></label>
     <p class="note" id="dir-note"></p>
     <label class="inline"><input id="autostart" type="checkbox" checked> 开机后在后台自动运行（推荐）</label>
+    <label class="inline"><input id="rescue" type="checkbox"> 从总预算里留一部分给没有做种者的种子</label>
     <details>
       <summary>更多选项</summary>
       <label>挑选方式
@@ -65,7 +66,7 @@
         </select>
       </label>
       <label class="inline"><input id="keep-stalled" type="checkbox"> 不自动换掉没动静的种子</label>
-      <label>死种最多再占 <input id="dead-gb" type="number" min="1" step="1"> GB（留空就按预算的两成算，至少 5 GB）</label>
+      <label>救援最多用 <input id="dead-gb" type="number" min="1" step="1"> GB（默认留两成，至少 5 GB，总预算更小时按总预算算）</label>
     </details>
     <button id="btn-preview" class="primary">看看它会挑哪些</button>
     <button id="btn-cancel" hidden>返回</button>
@@ -88,7 +89,7 @@
 
   <section class="card" id="dead-question" hidden>
     <h2>要不要也帮完全没人做种的种子挂个号？</h2>
-    <p>有一批种子已经没有任何做种者了。把它们挂上一开始不占硬盘空间。其中不少后来能在网上找到部分数据，一开始下载就会占空间，所以它们另有一个上限：最多再占 <span id="dead-allowance"></span>。能下完的，就多了一份保存。</p>
+    <p>每个救援任务都会按完整大小从总预算里预留空间。救援合计最多用 <span id="dead-allowance"></span>，有空位才加。</p>
     <button id="btn-dead-yes" class="primary">好，帮我挂上</button>
     <button id="btn-dead-no">先不用</button>
   </section>
@@ -154,6 +155,7 @@ function fillForm(s, dir, free) {
   $("mode").value = s.mode || "balanced";
   $("keep-stalled").checked = !!s.keep_stalled;
   $("dead-gb").value = s.dead_gb > 0 ? Math.round(s.dead_gb) : "";
+  $("rescue").checked = s.dead_choice === "yes";
 }
 
 function formValues() {
@@ -161,6 +163,7 @@ function formValues() {
     gb: Number($("gb").value), dir: $("dir").value, mode: $("mode").value,
     autostart: $("autostart").checked, keep_stalled: $("keep-stalled").checked,
     dead_gb: Number($("dead-gb").value) || 0,
+    answer: $("rescue").checked ? "yes" : "no",
   };
 }
 
@@ -177,13 +180,13 @@ function render(st) {
     fillForm(s, st.suggested_dir, st.free_gb);
     $("form-title").textContent = s.gb === 0 ? "第二步：告诉它你能出多少空间" : "修改设置";
     $("btn-start").textContent = s.gb === 0 ? "确认开始" : "保存修改";
-    $("running-summary").textContent = "预算 " + gb(s.gb) + "，已用 " + gb(st.spent_gb) +
+    $("running-summary").textContent = "总预算 " + gb(s.gb) + "，" + (st.client_note || "按完整大小已预留 " + gb(st.spent_gb)) +
       "，文件在 " + s.dir + "。" + (s.enabled ? "它每隔一会儿按最新的清单看一遍：没动静的换掉，有空余就补上。" : "现在处于暂停状态，种子照常下载和做种。");
     $("next-run").textContent = s.enabled ? "下一次检查：" + (st.next_run || "马上") : "";
     $("btn-stop").textContent = s.enabled ? "暂停自动运行" : "恢复自动运行";
     $("totals").textContent = st.torrents.length + " 个种子，共 " + gb(st.total_gb) +
       (st.stalled ? "，其中 " + st.stalled + " 个暂时没动静" : "");
-    $("dead-count").textContent = st.dead_count ? "另外挂着 " + st.dead_count + " 个没人做种的种子，已占 " + gb(st.dead_used_gb) + "，上限 " + gb(st.dead_allowance_gb) + "。" : "";
+    $("dead-count").textContent = st.dead_count ? "救援任务 " + st.dead_count + " 个，已下载 " + gb(st.dead_used_gb) + "，预算内的救援上限 " + gb(st.dead_allowance_gb) + "。暂停的任务仍占预留空间。" : "";
     $("dead-allowance").textContent = gb(st.dead_allowance_gb);
     const body = $("torrents");
     body.replaceChildren();
