@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>spareseed</title>
+<style>
+  :root { color-scheme: light; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         max-width: 760px; margin: 24px auto; padding: 0 16px; line-height: 1.7; color: #222; }
+  h1 { font-size: 28px; margin: 0; }
+  h2 { font-size: 18px; margin: 0 0 8px; }
+  header p { margin: 4px 0 0; color: #444; }
+  .card { border: 1px solid #ddd; border-radius: 10px; padding: 16px 20px; margin: 16px 0; }
+  button { font: inherit; padding: 10px 16px; border-radius: 8px; border: 1px solid #bbb; background: #f6f6f6;
+           cursor: pointer; margin: 4px 8px 4px 0; }
+  button.primary { background: #1f6feb; color: #fff; border-color: #1f6feb; }
+  button.danger { color: #b42318; }
+  input[type=number], input[type=text] { font: inherit; padding: 8px; border: 1px solid #bbb; border-radius: 6px; }
+  input[type=text] { width: 100%; box-sizing: border-box; }
+  label { display: block; margin: 10px 0; }
+  label.inline { display: flex; align-items: center; gap: 8px; }
+  .note { color: #555; font-size: 14px; }
+  .error { color: #b42318; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #eee; word-break: break-all; }
+  ul, ol { padding-left: 22px; margin: 8px 0; }
+  details { margin: 10px 0; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>spareseed</h1>
+  <p>把闲置的硬盘空间拿出来，给快没人保存的种子做种。</p>
+</header>
+
+<main>
+  <section class="card" id="connect" hidden>
+    <h2>第一步：连上 qBittorrent</h2>
+    <p>还没连上 qBittorrent。按下面三步做：</p>
+    <ol>
+      <li>还没装的话，去 <a href="https://www.qbittorrent.org/" target="_blank" rel="noreferrer">qBittorrent 官网</a> 下载安装，打开一次，同意使用须知。</li>
+      <li>把 qBittorrent 完全关掉，然后点「打开控制接口」。</li>
+      <li>重新打开 qBittorrent，再点「重新检查」。</li>
+    </ol>
+    <button id="btn-setup" class="primary">打开控制接口</button>
+    <button id="btn-recheck">重新检查</button>
+    <p class="note" id="setup-note"></p>
+  </section>
+
+  <section class="card" id="setup-form" hidden>
+    <h2 id="form-title">第二步：告诉它你能出多少空间</h2>
+    <label>我能出 <input id="gb" type="number" min="1" step="1" value="200"> GB 的硬盘空间</label>
+    <label>文件放在这个文件夹<br><input id="dir" type="text" spellcheck="false"></label>
+    <p class="note" id="dir-note"></p>
+    <label class="inline"><input id="autostart" type="checkbox" checked> 开机后在后台自动运行（推荐）</label>
+    <details>
+      <summary>更多选项</summary>
+      <label>挑选方式
+        <select id="mode">
+          <option value="balanced">均衡（推荐）：四分之一给大种子，其余给小种子</option>
+          <option value="small">数量优先：尽可能多救几个</option>
+          <option value="big">大种子优先</option>
+        </select>
+      </label>
+      <label class="inline"><input id="keep-stalled" type="checkbox"> 不自动换掉没动静的种子</label>
+      <label>死种最多再占 <input id="dead-gb" type="number" min="1" step="1"> GB（留空就按预算的两成算，至少 5 GB）</label>
+    </details>
+    <button id="btn-preview" class="primary">看看它会挑哪些</button>
+    <button id="btn-cancel" hidden>返回</button>
+    <div id="preview" hidden>
+      <p id="preview-summary"></p>
+      <ul id="preview-list"></ul>
+      <button id="btn-start" class="primary">确认开始</button>
+    </div>
+    <p class="note" id="form-note"></p>
+  </section>
+
+  <section class="card" id="running" hidden>
+    <h2>它正在后台照看</h2>
+    <p id="running-summary"></p>
+    <p class="note" id="next-run"></p>
+    <button id="btn-change">修改</button>
+    <button id="btn-stop">暂停自动运行</button>
+    <button id="btn-quit" class="danger">彻底退出</button>
+  </section>
+
+  <section class="card" id="dead-question" hidden>
+    <h2>要不要也帮完全没人做种的种子挂个号？</h2>
+    <p>有一批种子已经没有任何做种者了。把它们挂上一开始不占硬盘空间。其中不少后来能在网上找到部分数据，一开始下载就会占空间，所以它们另有一个上限：最多再占 <span id="dead-allowance"></span>。能下完的，就多了一份保存。</p>
+    <button id="btn-dead-yes" class="primary">好，帮我挂上</button>
+    <button id="btn-dead-no">先不用</button>
+  </section>
+
+  <section class="card" id="status" hidden>
+    <h2>现在的种子</h2>
+    <p id="totals"></p>
+    <table>
+      <thead><tr><th>进度</th><th>状态</th><th>大小</th><th>做种者</th><th>名字</th></tr></thead>
+      <tbody id="torrents"></tbody>
+    </table>
+    <p class="note" id="dead-count"></p>
+  </section>
+
+  <section class="card" id="log" hidden>
+    <h2>最近做了什么</h2>
+    <ul id="log-list"></ul>
+  </section>
+</main>
+
+<footer class="note">
+  <p>关掉这个网页不影响它干活。下次想看进度，再双击 spareseed 就行。</p>
+  <p>做种等于把你电脑里的这些文件发给别人，其中很多受版权保护，法律风险由做种的人自己承担。你的 IP 地址对连上来的同伴和 tracker 可见。</p>
+</footer>
+
+<script>
+const token = new URLSearchParams(location.search).get("t") || "";
+const $ = (id) => document.getElementById(id);
+let editing = false;
+
+async function api(path, body) {
+  const init = { headers: { "X-Spareseed": token } };
+  if (body !== undefined) {
+    init.method = "POST";
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const response = await fetch("/api/" + path, init);
+  return response.json();
+}
+
+const stateNames = {
+  downloading: "下载中", forcedDL: "下载中", metaDL: "获取信息中", stalledDL: "等待中",
+  uploading: "做种中", forcedUP: "做种中", stalledUP: "做种中（没人来拿）", pausedDL: "已暂停",
+  pausedUP: "已暂停", stoppedDL: "已暂停", stoppedUP: "已暂停", queuedDL: "排队中", queuedUP: "排队中", checkingDL: "检查中", checkingUP: "检查中",
+  error: "出错", missingFiles: "文件不见了",
+};
+const gb = (n) => (n >= 100 ? n.toFixed(0) : n.toFixed(2)) + " GB";
+const speed = (bps) => bps >= 1048576 ? (bps / 1048576).toFixed(1) + " MB/s" : Math.round(bps / 1024) + " KB/s";
+
+function show(id, visible) { $(id).hidden = !visible; }
+function note(id, text, isError) {
+  const el = $(id);
+  el.textContent = text;
+  el.className = isError ? "error" : "note";
+}
+
+function fillForm(s, dir, free) {
+  if (s.gb > 0) $("gb").value = Math.round(s.gb);
+  $("dir").value = s.dir || dir;
+  $("dir-note").textContent = "这块硬盘现在还剩 " + gb(free) + "。数字别超过它。";
+  $("autostart").checked = s.gb === 0 ? true : s.autostart;
+  $("mode").value = s.mode || "balanced";
+  $("keep-stalled").checked = !!s.keep_stalled;
+  $("dead-gb").value = s.dead_gb > 0 ? Math.round(s.dead_gb) : "";
+}
+
+function formValues() {
+  return {
+    gb: Number($("gb").value), dir: $("dir").value, mode: $("mode").value,
+    autostart: $("autostart").checked, keep_stalled: $("keep-stalled").checked,
+    dead_gb: Number($("dead-gb").value) || 0,
+  };
+}
+
+function render(st) {
+  const s = st.settings;
+  show("connect", !st.client_ok);
+  show("setup-form", st.client_ok && (editing || s.gb === 0));
+  show("running", st.client_ok && s.gb > 0 && !editing);
+  show("btn-cancel", st.client_ok && editing && s.gb > 0);
+  show("dead-question", st.client_ok && s.gb > 0 && !s.dead_choice);
+  show("status", st.client_ok && st.torrents.length > 0);
+  show("log", st.log.length > 0);
+  if (st.client_ok) {
+    fillForm(s, st.suggested_dir, st.free_gb);
+    $("form-title").textContent = s.gb === 0 ? "第二步：告诉它你能出多少空间" : "修改设置";
+    $("btn-start").textContent = s.gb === 0 ? "确认开始" : "保存修改";
+    $("running-summary").textContent = "预算 " + gb(s.gb) + "，已用 " + gb(st.spent_gb) +
+      "，文件在 " + s.dir + "。" + (s.enabled ? "它每隔一会儿按最新的清单看一遍：没动静的换掉，有空余就补上。" : "现在处于暂停状态，种子照常下载和做种。");
+    $("next-run").textContent = s.enabled ? "下一次检查：" + (st.next_run || "马上") : "";
+    $("btn-stop").textContent = s.enabled ? "暂停自动运行" : "恢复自动运行";
+    $("totals").textContent = st.torrents.length + " 个种子，共 " + gb(st.total_gb) +
+      (st.stalled ? "，其中 " + st.stalled + " 个暂时没动静" : "");
+    $("dead-count").textContent = st.dead_count ? "另外挂着 " + st.dead_count + " 个没人做种的种子，已占 " + gb(st.dead_used_gb) + "，上限 " + gb(st.dead_allowance_gb) + "。" : "";
+    $("dead-allowance").textContent = gb(st.dead_allowance_gb);
+    const body = $("torrents");
+    body.replaceChildren();
+    for (const t of st.torrents) {
+      const row = document.createElement("tr");
+      for (const text of [(t.progress * 100).toFixed(1) + "%", stateNames[t.state] || t.state,
+                          gb(t.size / 1073741824), String(Math.max(t.num_seeds, 0)), t.name]) {
+        const cell = document.createElement("td");
+        cell.textContent = text;
+        row.appendChild(cell);
+      }
+      body.appendChild(row);
+    }
+    const logList = $("log-list");
+    logList.replaceChildren();
+    for (const line of st.log.slice(-30).reverse()) {
+      const item = document.createElement("li");
+      item.textContent = line.time + "  " + line.text;
+      logList.appendChild(item);
+    }
+  }
+}
+
+async function refresh() {
+  const st = await api("state");
+  render(st);
+  return st;
+}
+
+async function act(fn) {
+  try { await fn(); } catch (e) { note("form-note", "出了点问题：" + (e.message || e), true); }
+}
+
+$("btn-setup").addEventListener("click", () => act(async () => {
+  const out = await api("setup", { port: 7474 });
+  if (out.error) { note("setup-note", out.error, true); return; }
+  note("setup-note", "好了。现在打开 qBittorrent，然后点「重新检查」。");
+}));
+$("btn-recheck").addEventListener("click", () => act(refresh));
+$("btn-preview").addEventListener("click", () => act(async () => {
+  note("form-note", "正在按最新的清单挑，稍等几秒…");
+  const out = await api("plan", formValues());
+  if (out.error) { note("form-note", out.error, true); return; }
+  note("form-note", "");
+  const plan = out.plan;
+  $("preview-summary").textContent = "已经用了 " + gb(plan.spent_gb) + "，还能放 " + gb(plan.remaining_gb) +
+    "。这次挑了 " + plan.torrents.length + " 个，共 " + gb(plan.used_gb) + "：";
+  const list = $("preview-list");
+  list.replaceChildren();
+  for (const t of plan.torrents.slice(0, 60)) {
+    const item = document.createElement("li");
+    item.textContent = gb(t.size_gb) + "，做种者 " + t.seeders + " 个，" + t.name;
+    list.appendChild(item);
+  }
+  if (plan.torrents.length > 60) {
+    const more = document.createElement("li");
+    more.textContent = "……还有 " + (plan.torrents.length - 60) + " 个";
+    list.appendChild(more);
+  }
+  show("preview", true);
+  editing = true;
+}));
+$("btn-start").addEventListener("click", () => act(async () => {
+  const out = await api("start", formValues());
+  if (out.error) { note("form-note", out.error, true); return; }
+  editing = false;
+  show("preview", false);
+  render(out.state);
+}));
+$("btn-change").addEventListener("click", () => { editing = true; show("preview", false); refresh(); });
+$("btn-cancel").addEventListener("click", () => { editing = false; show("preview", false); note("form-note", ""); refresh(); });
+$("btn-stop").addEventListener("click", () => act(async () => {
+  const st = await refresh();
+  const out = st.settings.enabled ? await api("stop", {}) : await api("resume", {});
+  if (out.error) { note("form-note", out.error, true); return; }
+  render(out.state);
+}));
+$("btn-quit").addEventListener("click", () => act(async () => {
+  if (!confirm("彻底退出后，它不再在后台照看，开机也不会自己启动。已经在做种的种子不受影响。确定退出？")) return;
+  await api("quit", { remove_autostart: true });
+  document.body.replaceChildren();
+  const p = document.createElement("p");
+  p.textContent = "已经退出。这个网页可以关了。";
+  document.body.appendChild(p);
+}));
+$("btn-dead-yes").addEventListener("click", () => act(async () => {
+  const out = await api("dead", { answer: "yes" });
+  if (out.error) return;
+  render(out.state);
+}));
+$("btn-dead-no").addEventListener("click", () => act(async () => {
+  const out = await api("dead", { answer: "no" });
+  if (out.error) return;
+  render(out.state);
+}));
+
+refresh().catch((e) => {
+  note("setup-note", "页面连不上 spareseed 程序。把 spareseed 关掉再双击一次。", true);
+  show("connect", true);
+});
+</script>
+</body>
+</html>

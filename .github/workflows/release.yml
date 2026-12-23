@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Package ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-amd64
+            goos: windows
+            goarch: amd64
+            # No console window: the page is the interface.
+            ldflags: "-s -w -H windowsgui"
+          - name: windows-arm64
+            goos: windows
+            goarch: arm64
+            ldflags: "-s -w -H windowsgui"
+          - name: macos-amd64
+            goos: darwin
+            goarch: amd64
+            ldflags: "-s -w"
+          - name: macos-arm64
+            goos: darwin
+            goarch: arm64
+            ldflags: "-s -w"
+          - name: linux-amd64
+            goos: linux
+            goarch: amd64
+            ldflags: "-s -w"
+          - name: linux-arm64
+            goos: linux
+            goarch: arm64
+            ldflags: "-s -w"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: |
+          mkdir -p stage
+          ext=""
+          if [ "${{ matrix.goos }}" = "windows" ]; then ext=".exe"; fi
+          go build -trimpath -ldflags "${{ matrix.ldflags }}" -o "stage/spareseed${ext}" .
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+      - name: Package
+        run: |
+          file="spareseed-${{ github.ref_name }}-${{ matrix.name }}"
+          cd stage
+          case "${{ matrix.goos }}" in
+            windows) zip -q "../${file}.zip" "spareseed.exe" ;;
+            darwin)
+              # A small app bundle so Finder opens it with a double click and it keeps running.
+              mkdir -p "Spareseed.app/Contents/MacOS"
+              mv spareseed "Spareseed.app/Contents/MacOS/spareseed"
+              cat > "Spareseed.app/Contents/Info.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>spareseed</string>
+            <key>CFBundleIdentifier</key>
+            <string>github.cyriusweng.spareseed</string>
+            <key>CFBundleName</key>
+            <string>Spareseed</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${{ github.ref_name }}</string>
+            <key>LSUIElement</key>
+            <true/>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+              zip -q -r "../${file}.zip" "Spareseed.app"
+              ;;
+            *) tar -czf "../${file}.tar.gz" spareseed ;;
+          esac
+      - name: Keep the package for the release job
+        uses: actions/upload-artifact@v7
+        with:
+          name: spareseed-${{ matrix.name }}
+          path: spareseed-${{ github.ref_name }}-${{ matrix.name }}.*
+          if-no-files-found: error
+
+  release:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: spareseed-*
+          merge-multiple: true
+          path: dist
+      - name: Create the release
+        run: |
+          ls -l dist
+          gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }}" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
